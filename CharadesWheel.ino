@@ -1,53 +1,47 @@
 /*
   Charades Wheel — M5Stack Dial
   ──────────────────────────────
-  5 categories selectable from a menu via the rotary encoder:
-    0 - Movies          (pool_movies.h)
-    1 - Animals         (pool_animals.h)
-    2 - Professions     (pool_jobs.h)
-    3 - Historical      (pool_history.h)
-    4 - Silly Scenarios (pool_silly.h)
+  5 categories via rotary encoder menu.
+  Each spin shows ONE EASY + ONE HARD option from that category's pool.
 
-  Flow:
-    MENU  → turn dial to pick category → tap to enter
-    IDLE  → tap to spin
-    SPINNING → auto-stops within 5s
-    RESULT → full-screen card → tap to dismiss (slot refreshes with random pick)
-    → back to IDLE (tap again to return to MENU)
+  Pool headers: pool_movies.h, pool_animals.h, pool_jobs.h, pool_history.h, pool_silly.h
+  Each defines POOL_X_EASY[], POOL_X_EASY_SIZE, POOL_X_HARD[], POOL_X_HARD_SIZE
 
-  NVS namespaces: "ch_mov", "ch_ani", "ch_job", "ch_his", "ch_sil"
-  Each stores 36 slot indices + "poolPtr".
+  States: MENU → IDLE → SPINNING → RESULT → IDLE
+  BtnA: return to MENU from IDLE
 */
 
 #include <M5Dial.h>
 #include <Preferences.h>
 #include <math.h>
 
-#include "pool_movies.h"    // POOL_MOVIES[],  POOL_MOVIES_SIZE
-#include "pool_animals.h"   // POOL_ANIMALS[], POOL_ANIMALS_SIZE
-#include "pool_jobs.h"      // POOL_JOBS[],    POOL_JOBS_SIZE
-#include "pool_history.h"   // POOL_HISTORY[], POOL_HISTORY_SIZE
-#include "pool_silly.h"     // POOL_SILLY[],   POOL_SILLY_SIZE
+#include "pool_movies.h"
+#include "pool_animals.h"
+#include "pool_jobs.h"
+#include "pool_history.h"
+#include "pool_silly.h"
 
 // ── Category table ────────────────────────────────────────────────────────────
 struct Category {
   const char*         label;
-  const char* const*  pool;
-  uint16_t            poolSize;
-  const char*         nvsNS;      // NVS namespace (max 15 chars)
-  uint32_t            accentR, accentG, accentB;  // result card top-bar colour
+  const char* const*  easyPool;
+  uint16_t            easySize;
+  const char* const*  hardPool;
+  uint16_t            hardSize;
+  const char*         nvsNS;
+  uint8_t             accentR, accentG, accentB;
 };
 
 static const Category CATS[] = {
-  { "MOVIES",     POOL_MOVIES,  POOL_MOVIES_SIZE,  "ch_mov", 140,  0,  0 },
-  { "ANIMALS",    POOL_ANIMALS, POOL_ANIMALS_SIZE, "ch_ani",  20,100, 20 },
-  { "JOBS",       POOL_JOBS,    POOL_JOBS_SIZE,    "ch_job",  20, 60,140 },
-  { "HISTORY",    POOL_HISTORY, POOL_HISTORY_SIZE, "ch_his", 100, 60,  0 },
-  { "SILLY",      POOL_SILLY,   POOL_SILLY_SIZE,   "ch_sil", 120,  0,120 },
+  { "MOVIES",  POOL_MOVIES_EASY,  POOL_MOVIES_EASY_SIZE,  POOL_MOVIES_HARD,  POOL_MOVIES_HARD_SIZE,  "ch_mov", 160,  20,  20 },
+  { "ANIMALS", POOL_ANIMALS_EASY, POOL_ANIMALS_EASY_SIZE, POOL_ANIMALS_HARD, POOL_ANIMALS_HARD_SIZE, "ch_ani",  20, 130,  20 },
+  { "JOBS",    POOL_JOBS_EASY,    POOL_JOBS_EASY_SIZE,    POOL_JOBS_HARD,    POOL_JOBS_HARD_SIZE,    "ch_job",  20,  80, 170 },
+  { "HISTORY", POOL_HISTORY_EASY, POOL_HISTORY_EASY_SIZE, POOL_HISTORY_HARD, POOL_HISTORY_HARD_SIZE, "ch_his", 160, 110,   0 },
+  { "SILLY",   POOL_SILLY_EASY,   POOL_SILLY_EASY_SIZE,   POOL_SILLY_HARD,   POOL_SILLY_HARD_SIZE,   "ch_sil", 140,   0, 160 },
 };
 static const uint8_t NUM_CATS = 5;
 
-// ── Wheel order: 1–36, European roulette sequence ─────────────────────────────
+// ── Wheel order: 1–36 ────────────────────────────────────────────────────────
 static const uint8_t WHEEL_ORDER[] = {
   32,15,19,4,21,2,25,17,34,6,27,13,36,11,30,8,23,10,5,
   24,16,33,1,20,14,31,9,22,18,29,7,28,12,35,3,26
@@ -60,43 +54,33 @@ static bool isRed(uint8_t n) {
   return false;
 }
 
-// ── NVS per-category state ────────────────────────────────────────────────────
+// ── NVS (tracks last-used pool indices to avoid immediate repeats) ─────────────
 Preferences prefs;
-static uint16_t slotMovie[NUM_CATS][36];
-static uint16_t poolPtr[NUM_CATS];
-static uint8_t  activeCat = 0;
+static uint16_t lastEasy[NUM_CATS];
+static uint16_t lastHard[NUM_CATS];
 
-void loadCatNVS(uint8_t c) {
-  prefs.begin(CATS[c].nvsNS, false);
-  poolPtr[c] = prefs.getUShort("poolPtr", 36);
-  for (uint8_t i = 0; i < 36; i++) {
-    char key[5]; sprintf(key, "s%02d", i);
-    slotMovie[c][i] = prefs.getUShort(key, (uint16_t)i % CATS[c].poolSize);
+void loadNVS() {
+  for (uint8_t c = 0; c < NUM_CATS; c++) {
+    prefs.begin(CATS[c].nvsNS, false);
+    lastEasy[c] = prefs.getUShort("le", 0);
+    lastHard[c] = prefs.getUShort("lh", 0);
+    prefs.end();
   }
-  prefs.end();
 }
 
-void saveCatSlot(uint8_t c, uint8_t slotIdx) {
+void saveNVS(uint8_t c) {
   prefs.begin(CATS[c].nvsNS, false);
-  char key[5]; sprintf(key, "s%02d", slotIdx);
-  prefs.putUShort(key, slotMovie[c][slotIdx]);
-  prefs.putUShort("poolPtr", poolPtr[c]);
+  prefs.putUShort("le", lastEasy[c]);
+  prefs.putUShort("lh", lastHard[c]);
   prefs.end();
 }
 
-void refreshSlot(uint8_t c, uint8_t slotIdx) {
-  uint16_t ps = CATS[c].poolSize;
-  uint16_t candidate; bool collision; int attempts = 0;
-  do {
-    candidate = random(ps);
-    collision = false;
-    for (uint8_t i = 0; i < 36; i++)
-      if (slotMovie[c][i] == candidate) { collision = true; break; }
-    attempts++;
-  } while (collision && attempts < 200);
-  poolPtr[c] = candidate;
-  slotMovie[c][slotIdx] = candidate;
-  saveCatSlot(c, slotIdx);
+// Pick a random index different from last used
+uint16_t pickRandom(uint16_t poolSize, uint16_t last) {
+  uint16_t idx;
+  int attempts = 0;
+  do { idx = random(poolSize); attempts++; } while (idx == last && attempts < 50);
+  return idx;
 }
 
 // ── Display / Canvas ──────────────────────────────────────────────────────────
@@ -104,13 +88,11 @@ M5Canvas canvas(&M5Dial.Display);
 static const int W  = 240;
 static const int CX = W/2, CY = W/2;
 
-// Wheel geometry
 static const float OUTER_R    = 108.0f;
 static const float INNER_R    =  68.0f;
 static const float BALL_TRACK = 116.0f;
 static const float HUB_R      =  52.0f;
 
-// Wheel colours (same for all cats)
 static const uint32_t C_FELT     = 0x0B2D0B;
 static const uint32_t C_WOOD     = 0x1C0A00;
 static const uint32_t C_WOOD_HI  = 0x2E1200;
@@ -123,26 +105,50 @@ static const uint32_t C_BLACK_SL = 0x080808;
 enum State { MENU, IDLE, SPINNING, RESULT };
 static State state = MENU;
 
-// Menu
-static int8_t menuSel = 0;
-static long   encBase = 0;
+static int8_t  menuSel   = 0;
+static long    encBase   = 0;
+static uint8_t activeCat = 0;
 
-// Spin
-static float wheelAngle = 0.0f, wheelVel = 0.0f;
+static float    wheelAngle = 0.0f, wheelVel = 0.0f;
 static const float FRICTION = 0.986f, STOP_VEL = 0.15f;
-static float ballAngle = 0.0f, ballVel = 0.0f;
+static float    ballAngle = 0.0f, ballVel = 0.0f;
 static const float BALL_FRICTION = 0.992f, BALL_DROP_VEL = 1.8f;
-static bool  ballDropped = false;
+static bool     ballDropped = false;
 static uint32_t spinStart = 0;
 static const uint32_t SPIN_MAX_MS = 5000;
 
-// Result
-static uint8_t resultSlotIdx = 0, resultNumber = 0;
+static uint8_t resultNumber = 0;
+static String  resultEasy, resultHard;  // picked at spin-stop
+
+// ── Word-wrap helper ──────────────────────────────────────────────────────────
+// Fills `lines[]`, returns line count. maxChars per line.
+int wordWrap(const String& t, String* lines, int maxLines, int maxChars) {
+  int count = 0;
+  String cur = "";
+  int start = 0;
+  while (start <= (int)t.length() && count < maxLines) {
+    int sp = t.indexOf(' ', start);
+    if (sp == -1) sp = t.length();
+    String word = t.substring(start, sp);
+    if (cur.length() == 0) {
+      cur = word;
+    } else if ((int)(cur.length() + 1 + word.length()) <= maxChars) {
+      cur += " " + word;
+    } else {
+      lines[count++] = cur;
+      cur = word;
+    }
+    start = sp + 1;
+    if (start > (int)t.length()) break;
+  }
+  if (cur.length() > 0 && count < maxLines) lines[count++] = cur;
+  return count;
+}
 
 // ── Draw helpers ──────────────────────────────────────────────────────────────
 void drawSlice(float s, float e, float IR, float OR, uint32_t col) {
   for (float a = s; a < e - 0.4f; a += 0.4f) {
-    float a0 = a*DEG_TO_RAD, a1 = (a+0.4f)*DEG_TO_RAD;
+    float a0=a*DEG_TO_RAD, a1=(a+0.4f)*DEG_TO_RAD;
     float x0i=CX+IR*cosf(a0),y0i=CY+IR*sinf(a0);
     float x1i=CX+IR*cosf(a1),y1i=CY+IR*sinf(a1);
     float x0o=CX+OR*cosf(a0),y0o=CY+OR*sinf(a0);
@@ -161,11 +167,9 @@ void drawWheel() {
   canvas.fillSprite(C_FELT);
   canvas.fillCircle(CX,CY,119,C_WOOD);
   drawRing(117,2,C_WOOD_HI);
-
   for (uint8_t i=0;i<WHEEL_SIZE;i++) {
-    uint8_t num=WHEEL_ORDER[i];
     float sa=wheelAngle-90.0f+i*sd;
-    drawSlice(sa,sa+sd,INNER_R,OUTER_R,isRed(num)?C_RED:C_BLACK_SL);
+    drawSlice(sa,sa+sd,INNER_R,OUTER_R,isRed(WHEEL_ORDER[i])?C_RED:C_BLACK_SL);
   }
   for (uint8_t i=0;i<WHEEL_SIZE;i++) {
     float a=(wheelAngle-90.0f+i*sd)*DEG_TO_RAD;
@@ -176,30 +180,25 @@ void drawWheel() {
     }
   }
   for (uint8_t i=0;i<WHEEL_SIZE;i++) {
-    uint8_t num=WHEEL_ORDER[i];
     float sa=wheelAngle-90.0f+i*sd;
     float midA=(sa+sd/2.0f)*DEG_TO_RAD;
     float r=INNER_R+(OUTER_R-INNER_R)*0.52f;
     canvas.setTextSize(1); canvas.setTextColor(0xFFFFFF);
     canvas.setTextDatum(middle_center);
-    canvas.drawString(String(num),(int)(CX+r*cosf(midA)),(int)(CY+r*sinf(midA)));
+    canvas.drawString(String(WHEEL_ORDER[i]),(int)(CX+r*cosf(midA)),(int)(CY+r*sinf(midA)));
   }
-
   drawRing(OUTER_R+1,5,C_GOLD_DIM); drawRing(OUTER_R+2,4,C_GOLD);
   drawRing(INNER_R-5,1,C_GOLD_DIM); drawRing(INNER_R-4,4,C_GOLD);
-
   for (int d=0;d<18;d++) {
     float a=(d*20.0f)*DEG_TO_RAD;
     int dx=CX+115*cosf(a),dy=CY+115*sinf(a);
     canvas.fillCircle(dx,dy,2,0xE8E8E8); canvas.drawCircle(dx,dy,2,0x888888);
   }
-
   canvas.fillCircle(CX,CY,(int)(INNER_R-5),C_WOOD);
   for (int d=0;d<12;d++) {
     float a=(d*30.0f)*DEG_TO_RAD;
     canvas.drawLine(CX,CY,CX+(INNER_R-6)*cosf(a),CY+(INNER_R-6)*sinf(a),C_WOOD_HI);
   }
-
   drawRing(HUB_R-4,1,C_GOLD_DIM); drawRing(HUB_R-3,4,C_GOLD);
   canvas.fillCircle(CX,CY,(int)(HUB_R-4),0x100500);
   for (int s=0;s<8;s++) {
@@ -226,9 +225,7 @@ void drawPointer() {
   canvas.fillCircle(CX,3,3,C_GOLD);
 }
 
-// ── Hub screens ───────────────────────────────────────────────────────────────
-void drawHubCatLabel() {
-  // Show current category name in hub
+void drawHubIdle() {
   canvas.setTextDatum(middle_center);
   canvas.setTextSize(1);
   canvas.setTextColor(C_GOLD);
@@ -244,118 +241,95 @@ void drawHubSpinning() {
   canvas.drawString("...", CX, CY);
 }
 
-// ── Menu screen ───────────────────────────────────────────────────────────────
+// ── Menu ──────────────────────────────────────────────────────────────────────
 void drawMenu() {
-  // Deep navy background — visible and easy on the eyes
   canvas.fillSprite(canvas.color888(12, 18, 40));
-
-  uint32_t gold    = canvas.color888(212, 160,  23);
-  uint32_t offwhite = canvas.color888(220, 220, 220);  // bright unselected text
-
-  // Title
+  uint32_t gold     = canvas.color888(212,160,23);
+  uint32_t offwhite = canvas.color888(220,220,220);
   canvas.setTextDatum(middle_center);
   canvas.setTextSize(2);
   canvas.setTextColor(gold);
   canvas.drawString("CHARADES", CX, 22);
-  canvas.fillRect(10, 36, W-20, 2, gold);
-
-  // Category list
-  int itemH   = 32;
-  int listTop = 46;
-  for (uint8_t i = 0; i < NUM_CATS; i++) {
-    int y   = listTop + i * itemH;
-    bool sel = (i == menuSel);
-
-    if (sel) {
-      // Filled accent bar for selected item
-      uint32_t ac = canvas.color888(CATS[i].accentR, CATS[i].accentG, CATS[i].accentB);
-      canvas.fillRoundRect(8, y, W-16, itemH-4, 6, ac);
-    } else {
-      // Subtle outline box for unselected items
-      canvas.drawRoundRect(8, y, W-16, itemH-4, 6, canvas.color888(60, 70, 100));
-    }
-
+  canvas.fillRect(10,36,W-20,2,gold);
+  int itemH=32, listTop=46;
+  for (uint8_t i=0;i<NUM_CATS;i++) {
+    int y=listTop+i*itemH;
+    bool sel=(i==menuSel);
+    if (sel) canvas.fillRoundRect(8,y,W-16,itemH-4,6,canvas.color888(CATS[i].accentR,CATS[i].accentG,CATS[i].accentB));
+    else     canvas.drawRoundRect(8,y,W-16,itemH-4,6,canvas.color888(60,70,100));
     canvas.setTextDatum(middle_center);
-    canvas.setTextSize(sel ? 2 : 1);
-    canvas.setTextColor(sel ? canvas.color888(255, 245, 220) : offwhite);
-    canvas.drawString(CATS[i].label, CX, y + (itemH-4)/2);
+    canvas.setTextSize(sel?2:1);
+    canvas.setTextColor(sel?canvas.color888(255,245,220):offwhite);
+    canvas.drawString(CATS[i].label, CX, y+(itemH-4)/2);
   }
-
-  canvas.fillRect(10, W-18, W-20, 2, gold);
+  canvas.fillRect(10,W-18,W-20,2,gold);
   canvas.setTextSize(1);
-  canvas.setTextColor(canvas.color888(160, 160, 160));
+  canvas.setTextColor(canvas.color888(160,160,160));
   canvas.setTextDatum(middle_center);
   canvas.drawString("TURN TO SELECT  TAP TO PLAY", CX, W-8);
 }
 
-// ── Full-screen result card ───────────────────────────────────────────────────
+// ── Result screen: EASY top half, HARD bottom half ───────────────────────────
+void drawTextBlock(const String& text, int areaTop, int areaBot, uint32_t col, int maxChars) {
+  String lines[4];
+  int n = wordWrap(text, lines, 4, maxChars);
+  int lineH  = 18;
+  int totalH = n * lineH;
+  int startY = areaTop + (areaBot - areaTop - totalH) / 2 + lineH / 2;
+  canvas.setTextSize(2);
+  canvas.setTextColor(col);
+  canvas.setTextDatum(middle_center);
+  for (int i = 0; i < n; i++)
+    canvas.drawString(lines[i], CX, startY + i * lineH);
+}
+
 void drawResultScreen() {
   const Category& cat = CATS[activeCat];
-  const char* text = cat.pool[slotMovie[activeCat][resultSlotIdx]];
-
-  uint32_t ivory   = canvas.color888(253,245,230);
-  uint32_t deepred = canvas.color888(cat.accentR, cat.accentG, cat.accentB);
-  uint32_t txtcol  = canvas.color888(
-    max(0, (int)cat.accentR - 20),
-    max(0, (int)cat.accentG - 20),
-    max(0, (int)cat.accentB - 20)
-  );
+  uint32_t ivory  = canvas.color888(253,245,230);
+  uint32_t accent = canvas.color888(cat.accentR, cat.accentG, cat.accentB);
+  uint32_t green  = canvas.color888(20,160,20);
+  uint32_t red    = canvas.color888(190,20,20);
+  uint32_t gold   = canvas.color888(212,160,23);
 
   canvas.fillSprite(ivory);
-  canvas.fillRect(0, 0, W, 44, deepred);
 
-  // Category label in bar
+  // ── Top bar: category + slot number ──────────────────────────────────────
+  canvas.fillRect(0, 0, W, 32, accent);
   canvas.setTextDatum(middle_center);
   canvas.setTextSize(1);
   canvas.setTextColor(ivory);
-  canvas.drawString(cat.label, CX, 12);
+  canvas.drawString(String(cat.label) + "  #" + String(resultNumber), CX, 16);
+  canvas.fillRect(0, 32, W, 3, gold);
 
-  // Slot number
-  canvas.setTextSize(2);
-  canvas.drawString(String(resultNumber), CX, 30);
-
-  // Gold divider
-  canvas.fillRect(10, 44, W-20, 3, canvas.color888(212,160,23));
-
-  // Text — word-wrap to fit display, up to 5 lines
-  String t = String(text);
-  String lines[5];
-  int lineCount = 0;
-  String current = "";
-  int start = 0;
-  const int MAX_CHARS = 16;
-
-  while (start <= (int)t.length() && lineCount < 5) {
-    int space = t.indexOf(' ', start);
-    if (space == -1) space = t.length();
-    String word = t.substring(start, space);
-    if (current.length() == 0) {
-      current = word;
-    } else if ((int)(current.length()+1+word.length()) <= MAX_CHARS) {
-      current += " " + word;
-    } else {
-      lines[lineCount++] = current;
-      current = word;
-    }
-    start = space + 1;
-    if (start > (int)t.length()) break;
-  }
-  if (current.length() > 0 && lineCount < 5) lines[lineCount++] = current;
-
-  int lineH = 22;
-  int areaTop = 54, areaBot = 200;
-  int totalH = lineCount * lineH;
-  int startY = areaTop + (areaBot - areaTop - totalH) / 2 + lineH / 2;
-
-  canvas.setTextSize(2);
-  canvas.setTextColor(deepred);
-  canvas.setTextDatum(middle_center);
-  for (int i = 0; i < lineCount; i++)
-    canvas.drawString(lines[i], CX, startY + i * lineH);
-
-  canvas.fillRect(10, 202, W-20, 3, canvas.color888(212,160,23));
+  // ── EASY block (35–115) ───────────────────────────────────────────────────
+  // Green label badge
+  canvas.fillRoundRect(6, 36, 56, 16, 4, green);
   canvas.setTextSize(1);
-  canvas.setTextColor(deepred);
+  canvas.setTextColor(ivory);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString("EASY", 34, 44);
+
+  // Easy text
+  drawTextBlock(resultEasy, 52, 112, green, 15);
+
+  // ── Divider ───────────────────────────────────────────────────────────────
+  canvas.fillRect(0, 115, W, 2, canvas.color888(200,180,150));
+
+  // ── HARD block (117–210) ─────────────────────────────────────────────────
+  // Red label badge
+  canvas.fillRoundRect(6, 118, 56, 16, 4, red);
+  canvas.setTextSize(1);
+  canvas.setTextColor(ivory);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString("HARD", 34, 126);
+
+  // Hard text
+  drawTextBlock(resultHard, 134, 205, red, 15);
+
+  // ── Bottom bar ────────────────────────────────────────────────────────────
+  canvas.fillRect(0, 207, W, 2, gold);
+  canvas.setTextSize(1);
+  canvas.setTextColor(accent);
   canvas.setTextDatum(middle_center);
   canvas.drawString("TAP TO CONTINUE", CX, 220);
 }
@@ -367,23 +341,34 @@ uint8_t slotIdxAtPointer() {
   return (uint8_t)(n / sd) % WHEEL_SIZE;
 }
 
+void pickResult() {
+  uint8_t c = activeCat;
+  uint16_t ei = pickRandom(CATS[c].easySize, lastEasy[c]);
+  uint16_t hi = pickRandom(CATS[c].hardSize, lastHard[c]);
+  lastEasy[c] = ei;
+  lastHard[c] = hi;
+  resultEasy = String(CATS[c].easyPool[ei]);
+  resultHard = String(CATS[c].hardPool[hi]);
+  saveNVS(c);
+}
+
 void startSpin() {
-  wheelVel = 8.0f + random(60) * 0.1f;
-  ballVel  = -(6.0f + random(40) * 0.1f);
-  ballAngle = random(360);
+  wheelVel    = 8.0f + random(60) * 0.1f;
+  ballVel     = -(6.0f + random(40) * 0.1f);
+  ballAngle   = random(360);
   ballDropped = false;
-  spinStart = millis();
-  state = SPINNING;
+  spinStart   = millis();
+  state       = SPINNING;
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 void setup() {
   auto cfg = M5.config();
-  M5Dial.begin(cfg, true, false);  // encoder=true
+  M5Dial.begin(cfg, true, false);
   M5Dial.Display.setBrightness(220);
   canvas.createSprite(W, W);
   randomSeed(analogRead(0));
-  for (uint8_t c = 0; c < NUM_CATS; c++) loadCatNVS(c);
+  loadNVS();
   encBase = M5Dial.Encoder.read();
 }
 
@@ -393,27 +378,21 @@ void loop() {
   auto touch = M5Dial.Touch.getDetail();
   bool tapped = touch.wasClicked();
 
-  // Encoder — only active in MENU and IDLE (to go back to MENU)
   long encNow = M5Dial.Encoder.read();
   int notches = (encNow - encBase) / 4;
   if (notches != 0) {
     encBase += notches * 4;
-    if (state == MENU) {
+    if (state == MENU)
       menuSel = (menuSel + notches % NUM_CATS + NUM_CATS) % NUM_CATS;
-    }
   }
 
   switch (state) {
     case MENU:
-      if (tapped) {
-        activeCat = menuSel;
-        state = IDLE;
-      }
+      if (tapped) { activeCat = menuSel; state = IDLE; }
       break;
 
     case IDLE:
       if (tapped) startSpin();
-      // Long-press encoder button to go back to menu — use BtnA
       if (M5Dial.BtnA.wasPressed()) state = MENU;
       break;
 
@@ -421,10 +400,8 @@ void loop() {
       uint32_t elapsed = millis() - spinStart;
       float fr  = (elapsed > 4000) ? 0.92f : FRICTION;
       float bfr = (elapsed > 4000) ? 0.92f : BALL_FRICTION;
-
       wheelAngle += wheelVel; wheelVel *= fr;
       ballAngle  += ballVel;  ballVel  *= bfr;
-
       if (!ballDropped && fabsf(ballVel) < BALL_DROP_VEL) {
         ballDropped = true;
         float sd = 360.0f / WHEEL_SIZE;
@@ -432,22 +409,18 @@ void loop() {
       }
       if (fabsf(wheelVel) < STOP_VEL || elapsed >= SPIN_MAX_MS) {
         wheelVel = ballVel = 0;
-        resultSlotIdx = slotIdxAtPointer();
-        resultNumber  = WHEEL_ORDER[resultSlotIdx];
+        resultNumber = WHEEL_ORDER[slotIdxAtPointer()];
+        pickResult();
         state = RESULT;
       }
       break;
     }
 
     case RESULT:
-      if (tapped) {
-        refreshSlot(activeCat, resultSlotIdx);
-        state = IDLE;
-      }
+      if (tapped) state = IDLE;
       break;
   }
 
-  // ── Render ───────────────────────────────────────────────────────────────
   if (state == MENU) {
     drawMenu();
   } else if (state == RESULT) {
@@ -456,7 +429,7 @@ void loop() {
     drawWheel();
     if (state == SPINNING) drawBall();
     drawPointer();
-    drawHubCatLabel();
+    drawHubIdle();
     if (state == SPINNING) drawHubSpinning();
   }
 
