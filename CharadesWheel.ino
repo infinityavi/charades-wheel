@@ -246,38 +246,44 @@ void drawHubSpinning() {
 
 // ── Menu screen ───────────────────────────────────────────────────────────────
 void drawMenu() {
-  canvas.fillSprite(0x050505);
+  // Deep navy background — visible and easy on the eyes
+  canvas.fillSprite(canvas.color888(12, 18, 40));
+
+  uint32_t gold    = canvas.color888(212, 160,  23);
+  uint32_t offwhite = canvas.color888(220, 220, 220);  // bright unselected text
 
   // Title
-  uint32_t gold = canvas.color888(212,160,23);
   canvas.setTextDatum(middle_center);
   canvas.setTextSize(2);
   canvas.setTextColor(gold);
   canvas.drawString("CHARADES", CX, 22);
-  canvas.fillRect(10,36,W-20,2,gold);
+  canvas.fillRect(10, 36, W-20, 2, gold);
 
   // Category list
-  int itemH = 32;
+  int itemH   = 32;
   int listTop = 46;
   for (uint8_t i = 0; i < NUM_CATS; i++) {
-    int y = listTop + i * itemH;
+    int y   = listTop + i * itemH;
     bool sel = (i == menuSel);
 
-    // Highlight bar
     if (sel) {
+      // Filled accent bar for selected item
       uint32_t ac = canvas.color888(CATS[i].accentR, CATS[i].accentG, CATS[i].accentB);
       canvas.fillRoundRect(8, y, W-16, itemH-4, 6, ac);
+    } else {
+      // Subtle outline box for unselected items
+      canvas.drawRoundRect(8, y, W-16, itemH-4, 6, canvas.color888(60, 70, 100));
     }
 
     canvas.setTextDatum(middle_center);
     canvas.setTextSize(sel ? 2 : 1);
-    canvas.setTextColor(sel ? canvas.color888(255,245,220) : canvas.color888(140,140,140));
+    canvas.setTextColor(sel ? canvas.color888(255, 245, 220) : offwhite);
     canvas.drawString(CATS[i].label, CX, y + (itemH-4)/2);
   }
 
-  canvas.fillRect(10,W-18,W-20,2,gold);
+  canvas.fillRect(10, W-18, W-20, 2, gold);
   canvas.setTextSize(1);
-  canvas.setTextColor(canvas.color888(80,80,80));
+  canvas.setTextColor(canvas.color888(160, 160, 160));
   canvas.setTextDatum(middle_center);
   canvas.drawString("TURN TO SELECT  TAP TO PLAY", CX, W-8);
 }
